@@ -1,0 +1,809 @@
+#!/usr/bin/env python3
+"""Transcribe a YouTube video (or a local audio/video file) to text.
+
+Audio never touches the SSD: yt-dlp (for YouTube URLs) pipes a single HTTPS
+audio stream to ffmpeg, which decodes it to 16 kHz mono float32 PCM in memory;
+the PCM is sent straight to Handy's transcription engine over its internal
+worker protocol on stdin.
+
+Why the worker and not `handy --transcribe-file`?
+  * `--transcribe-file` starts a Tauri app instance: macOS briefly shows a
+    Handy icon in the Dock/menu bar on every call.
+  * Its code path also opens the WAV path twice (validation, then reading), so
+    it cannot read a plain FIFO.
+  * The public app has no external API for transcribing a file: its worker
+    protocol is the same pipe Handy itself uses for dictation and batch work.
+    `handy --transcribe-worker` runs before any UI/Tauri initialization and
+    exits after we close its stdin, so nothing appears on screen.
+
+Tested with Handy 0.10.3 (Parakeet Ultra Q8_0, 16 kHz mono float32 PCM).
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import threading
+import time
+from typing import NoReturn
+from urllib.parse import parse_qs, urlparse
+
+DEFAULT_HANDY = "/Applications/Handy.app/Contents/MacOS/handy"
+HANDY_DATA_DIR = os.path.expanduser(
+    "~/Library/Application Support/com.pais.handy"
+)
+SAMPLE_RATE = 16000
+DEFAULT_MAX_SECONDS = 4 * 3600
+MAX_PROTOCOL_BYTES = 0xFFFFFFFF
+TRANSCODE_TIMEOUT_SECS = 3600.0
+STDERR_LIMIT_BYTES = 64 * 1024
+HANDY_STDERR_LIMIT_BYTES = 16 * 1024
+HANDY_HELLO_TIMEOUT = 15.0
+HANDY_LOAD_TIMEOUT = 180.0
+HANDY_RUN_MIN_TIMEOUT = 300.0
+HANDY_CLOSE_TIMEOUT = 5.0
+MAX_RESPONSE_JSON_BYTES = 16 * 1024 * 1024
+MAX_RESPONSE_PCM_BYTES = 16 * 1024 * 1024
+READ_CHUNK_BYTES = 256 * 1024
+WRITE_CHUNK_BYTES = 1024 * 1024
+YOUTUBE_HOSTS = {
+    "youtube.com",
+    "www.youtube.com",
+    "m.youtube.com",
+    "music.youtube.com",
+}
+VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+
+
+def die(message: str, code: int = 1) -> NoReturn:
+    print(f"yt-transcribe: {message}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def tail(text: str, limit: int = 800) -> str:
+    text = text.strip()
+    if len(text) <= limit:
+        return text
+    return "..." + text[-limit:]
+
+
+class TailBuffer:
+    """Thread-safe bounded byte buffer that keeps only the newest bytes."""
+
+    def __init__(self, limit: int = STDERR_LIMIT_BYTES) -> None:
+        self.limit = limit
+        self._data = bytearray()
+        self._lock = threading.Lock()
+
+    def append(self, chunk: bytes) -> None:
+        if not chunk:
+            return
+        with self._lock:
+            self._data.extend(chunk)
+            excess = len(self._data) - self.limit
+            if excess > 0:
+                del self._data[:excess]
+
+    def text(self) -> str:
+        with self._lock:
+            return self._data.decode(errors="replace")
+
+
+def start_drain(stream, sink: TailBuffer) -> threading.Thread:
+    def drain() -> None:
+        try:
+            while True:
+                chunk = stream.read(8192)
+                if not chunk:
+                    break
+                sink.append(chunk)
+        except (OSError, ValueError):
+            pass
+
+    thread = threading.Thread(target=drain, daemon=True)
+    thread.start()
+    return thread
+
+
+def close_stream(stream) -> None:
+    if stream is None:
+        return
+    try:
+        stream.close()
+    except (OSError, ValueError):
+        pass
+
+
+def terminate_process(proc: subprocess.Popen | None) -> None:
+    """Stop a process (and its process group on POSIX) and reap it."""
+    if proc is None or proc.poll() is not None:
+        return
+    use_group = os.name == "posix" and hasattr(os, "killpg")
+    try:
+        if use_group:
+            os.killpg(proc.pid, signal.SIGTERM)
+        else:
+            proc.terminate()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=2.0)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        if use_group:
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def get_ffmpeg() -> str:
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg:
+        return ffmpeg
+    for candidate in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"):
+        if os.access(candidate, os.X_OK):
+            return candidate
+    die("ffmpeg not found in PATH. Install it first (e.g. brew install ffmpeg).")
+
+
+def find_ytdlp(explicit: str | None) -> list[str]:
+    if explicit:
+        path = shutil.which(explicit)
+        if path is None and os.path.isfile(explicit) and os.access(explicit, os.X_OK):
+            path = explicit
+        if path is None:
+            die(f"yt-dlp not found: {explicit}")
+        return [path]
+    path = shutil.which("yt-dlp")
+    if path:
+        return [path]
+    for candidate in (
+        os.path.expanduser("~/.local/bin/yt-dlp"),
+        "/opt/homebrew/bin/yt-dlp",
+        "/usr/local/bin/yt-dlp",
+    ):
+        if os.access(candidate, os.X_OK):
+            return [candidate]
+    for uvx in (shutil.which("uvx"), os.path.expanduser("~/.local/bin/uvx")):
+        if uvx and os.access(uvx, os.X_OK):
+            return [uvx, "yt-dlp"]
+    die("yt-dlp not found. Install it first (brew install yt-dlp), or use --yt-dlp.")
+
+
+def canonical_youtube_url(raw: str) -> str:
+    parsed = urlparse(raw.strip())
+    if parsed.scheme not in ("http", "https"):
+        die("only a single YouTube video URL is supported", 2)
+    host = (parsed.hostname or "").lower()
+    if host == "youtu.be":
+        parts = [part for part in parsed.path.split("/") if part]
+        if len(parts) != 1:
+            die("send a link to a single YouTube video", 2)
+        video_id = parts[0]
+    elif host in YOUTUBE_HOSTS:
+        path = parsed.path.rstrip("/")
+        if path == "/watch":
+            video_ids = parse_qs(parsed.query).get("v", [])
+            if len(video_ids) != 1:
+                die("send a link to a single YouTube video", 2)
+            video_id = video_ids[0]
+        elif path.startswith("/shorts/") and path.count("/") == 2:
+            video_id = path.split("/")[-1]
+        elif path.startswith("/embed/") and path.count("/") == 2:
+            video_id = path.split("/")[-1]
+        else:
+            die(
+                "send a link to a single YouTube video "
+                "(playlists, channels, and live streams are not supported)",
+                2,
+            )
+    else:
+        die("only YouTube video URLs are supported", 2)
+    if not VIDEO_ID_RE.fullmatch(video_id):
+        die("invalid YouTube video id in link", 2)
+    return f"https://www.youtube.com/watch?v={video_id}"
+
+
+def read_pcm_stream(
+    proc: subprocess.Popen, max_bytes: int, deadline: float
+) -> bytearray:
+    assert proc.stdout is not None
+    fd = proc.stdout.fileno()
+    pcm = bytearray()
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        ready, _, _ = select.select([fd], [], [], min(remaining, 0.5))
+        if not ready:
+            continue
+        chunk = os.read(fd, READ_CHUNK_BYTES)
+        if not chunk:
+            break
+        pcm.extend(chunk)
+        if len(pcm) > max_bytes:
+            seconds = max_bytes / 4 / SAMPLE_RATE
+            die(
+                f"audio exceeds the {seconds:g}s limit "
+                "(use --max-seconds to raise it)"
+            )
+    if len(pcm) % 4 != 0:
+        die("ffmpeg returned truncated PCM data")
+    return pcm
+
+
+def ffmpeg_input_cmd(ffmpeg: str, input_args: list[str]) -> list[str]:
+    return [
+        ffmpeg,
+        "-hide_banner",
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-xerror",
+        *input_args,
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        str(SAMPLE_RATE),
+        "-f",
+        "f32le",
+        "-acodec",
+        "pcm_f32le",
+        "pipe:1",
+    ]
+
+
+def decode_file_to_pcm(ffmpeg: str, path: str, max_bytes: int) -> bytearray:
+    if not os.path.isfile(path):
+        die(f"file not found: {path}")
+    cmd = ffmpeg_input_cmd(ffmpeg, ["-i", path])
+    stderr_buf = TailBuffer()
+    proc: subprocess.Popen | None = None
+    drain: threading.Thread | None = None
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        drain = start_drain(proc.stderr, stderr_buf)
+        try:
+            pcm = read_pcm_stream(
+                proc, max_bytes, time.monotonic() + TRANSCODE_TIMEOUT_SECS
+            )
+        except TimeoutError:
+            die("ffmpeg timed out")
+        try:
+            return_code = proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            die("ffmpeg did not exit")
+        if return_code != 0:
+            die(f"ffmpeg failed: {tail(stderr_buf.text())}")
+        if not pcm:
+            die("ffmpeg produced no audio")
+        return pcm
+    finally:
+        terminate_process(proc)
+        if proc is not None:
+            close_stream(proc.stdout)
+        if drain is not None:
+            drain.join(timeout=2.0)
+        if proc is not None:
+            close_stream(proc.stderr)
+
+
+def decode_url_to_pcm(
+    ytdlp: list[str], ffmpeg: str, url: str, max_bytes: int
+) -> bytearray:
+    yt_cmd = [
+        *ytdlp,
+        "--ignore-config",
+        "--no-plugin-dirs",
+        "--no-check-formats",
+        "--no-playlist",
+        "--quiet",
+        "--no-progress",
+        "--retries",
+        "0",
+        "--fragment-retries",
+        "0",
+        "--extractor-retries",
+        "0",
+        "--abort-on-unavailable-fragments",
+        "--match-filters",
+        "availability=public & live_status=not_live",
+        "-f",
+        "bestaudio[protocol=https]",
+        "-o",
+        "-",
+        "--",
+        url,
+    ]
+    ff_cmd = ffmpeg_input_cmd(ffmpeg, ["-i", "pipe:0"])
+    yt_err = TailBuffer()
+    ff_err = TailBuffer()
+    yt: subprocess.Popen | None = None
+    ff: subprocess.Popen | None = None
+    drains: list[threading.Thread] = []
+    try:
+        yt = subprocess.Popen(
+            yt_cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        drains.append(start_drain(yt.stderr, yt_err))
+        assert yt.stdout is not None
+        ff = subprocess.Popen(
+            ff_cmd,
+            stdin=yt.stdout,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        yt.stdout.close()
+        drains.append(start_drain(ff.stderr, ff_err))
+        deadline = time.monotonic() + TRANSCODE_TIMEOUT_SECS
+        try:
+            pcm = read_pcm_stream(ff, max_bytes, deadline)
+        except TimeoutError:
+            die("download/decode timed out")
+        try:
+            ff_rc = ff.wait(timeout=max(1.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            die("ffmpeg did not exit")
+        if ff_rc != 0:
+            terminate_process(yt)
+            try:
+                yt_rc: int | None = yt.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                yt_rc = None
+            parts = [f"ffmpeg (exit {ff_rc}): {tail(ff_err.text())}"]
+            if yt_rc is None:
+                parts.append(f"yt-dlp did not exit: {tail(yt_err.text())}")
+            elif yt_rc != 0:
+                parts.append(f"yt-dlp (exit {yt_rc}): {tail(yt_err.text())}")
+            die("; ".join(parts))
+        try:
+            yt_rc = yt.wait(timeout=max(1.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            die(f"yt-dlp did not exit: {tail(yt_err.text())}")
+        if yt_rc != 0:
+            die(f"yt-dlp (exit {yt_rc}): {tail(yt_err.text())}")
+        if not pcm:
+            die("no audio received from URL")
+        return pcm
+    finally:
+        for proc in (ff, yt):
+            terminate_process(proc)
+        for proc in (ff, yt):
+            if proc is not None:
+                close_stream(proc.stdout)
+        for thread in drains:
+            thread.join(timeout=2.0)
+        for proc in (ff, yt):
+            if proc is not None:
+                close_stream(proc.stderr)
+
+
+def resolve_model(hint: str | None) -> str:
+    """Find the GGUF model file Handy has selected (or --model path/id)."""
+    if hint is not None:
+        ref = hint.strip()
+        if not ref:
+            die("empty --model value")
+        expanded = os.path.expanduser(ref)
+        if os.path.isfile(expanded):
+            return os.path.abspath(expanded)
+        if (
+            ref.startswith(("/", "~", "./", "../"))
+            or "\\" in ref
+            or not ref.endswith(".gguf")
+        ):
+            die(f"model file not found: {ref}")
+        model_ref = ref
+    else:
+        settings_path = os.path.join(HANDY_DATA_DIR, "settings_store.json")
+        try:
+            with open(settings_path, "r", encoding="utf-8") as settings_file:
+                data = json.load(settings_file)
+        except (OSError, json.JSONDecodeError) as exc:
+            die(f"cannot read Handy settings ({settings_path}): {exc}")
+        if not isinstance(data, dict) or not isinstance(data.get("settings"), dict):
+            die(f"invalid Handy settings file ({settings_path})")
+        selected = data["settings"].get("selected_model")
+        if not isinstance(selected, str) or not selected.strip():
+            die("no model selected in Handy; pick one in Handy or pass --model")
+        model_ref = selected.strip()
+        expanded = os.path.expanduser(model_ref)
+        if os.path.isfile(expanded):
+            return os.path.abspath(expanded)
+        if not model_ref.endswith(".gguf"):
+            die(f"invalid model id in Handy settings: {model_ref}")
+
+    if "/" in model_ref:
+        repo_id, filename = model_ref.rsplit("/", 1)
+        repo_dir_name = "models--" + repo_id.replace("/", "--")
+        hf_home = os.environ.get("HF_HOME")
+        cache_roots = []
+        if hf_home:
+            cache_roots.append(os.path.join(hf_home, "hub"))
+        cache_roots.append(os.path.expanduser("~/.cache/huggingface/hub"))
+        for hub in cache_roots:
+            repo_dir = os.path.join(hub, repo_dir_name)
+            snapshots: list[str] = []
+            refs_main = os.path.join(repo_dir, "refs", "main")
+            if os.path.isfile(refs_main):
+                try:
+                    with open(refs_main, encoding="utf-8") as ref_file:
+                        commit = ref_file.read().strip()
+                    if commit:
+                        snapshots.append(os.path.join(repo_dir, "snapshots", commit))
+                except OSError:
+                    pass
+            snapshots.extend(
+                sorted(glob.glob(os.path.join(repo_dir, "snapshots", "*")))
+            )
+            for snapshot in snapshots:
+                candidate = os.path.join(snapshot, filename)
+                if os.path.isfile(candidate):
+                    return candidate
+    filename = os.path.basename(model_ref)
+    local_candidate = os.path.join(HANDY_DATA_DIR, "models", filename)
+    if os.path.isfile(local_candidate):
+        return local_candidate
+    die(
+        f"model file for '{model_ref}' not found in Handy's HF cache; "
+        "download it in Handy or pass --model /path/to/model.gguf"
+    )
+
+
+class HandyWorker:
+    """Minimal client for Handy's `--transcribe-worker` stdin/stdout protocol."""
+
+    def __init__(self, handy: str):
+        if not (os.path.isfile(handy) and os.access(handy, os.X_OK)):
+            die(f"Handy executable not found: {handy}")
+        env = os.environ.copy()
+        env.setdefault("HANDY_TRANSCRIBE_WORKER_LOG", "error")
+        try:
+            self.proc = subprocess.Popen(
+                [handy, "--transcribe-worker"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            die(f"cannot start Handy worker: {exc}")
+        self.stderr_buf = TailBuffer(HANDY_STDERR_LIMIT_BYTES)
+        self._stderr_thread = start_drain(self.proc.stderr, self.stderr_buf)
+
+    def _fail(self, message: str) -> NoReturn:
+        details = tail(self.stderr_buf.text(), 600)
+        if details:
+            message = f"{message}\n{details}"
+        die(message)
+
+    def _send(
+        self,
+        request: dict,
+        stage: str,
+        pcm: bytes | bytearray = b"",
+        timeout: float = 60.0,
+    ) -> None:
+        try:
+            payload = json.dumps(request, separators=(",", ":")).encode()
+        except (TypeError, ValueError) as exc:
+            die(f"cannot encode {stage} request: {exc}")
+        errors: list[BaseException] = []
+        assert self.proc.stdin is not None
+        stdin = self.proc.stdin
+
+        def writer() -> None:
+            try:
+                stdin.write(struct.pack("<I", len(payload)))
+                stdin.write(payload)
+                stdin.write(struct.pack("<I", len(pcm)))
+                if pcm:
+                    view = memoryview(pcm)
+                    for offset in range(0, len(view), WRITE_CHUNK_BYTES):
+                        stdin.write(view[offset : offset + WRITE_CHUNK_BYTES])
+                stdin.flush()
+            except BaseException as exc:
+                errors.append(exc)
+
+        thread = threading.Thread(target=writer, daemon=True)
+        thread.start()
+        thread.join(timeout)
+        if thread.is_alive():
+            terminate_process(self.proc)
+            self._fail(f"timed out sending {stage} to Handy worker")
+        if errors:
+            terminate_process(self.proc)
+            self._fail(f"failed to send {stage} to Handy worker: {errors[0]}")
+
+    def _read_exact(self, size: int, deadline: float, stage: str) -> bytes:
+        assert self.proc.stdout is not None
+        fd = self.proc.stdout.fileno()
+        buf = bytearray()
+        while len(buf) < size:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                terminate_process(self.proc)
+                self._fail(f"timed out waiting for {stage} from Handy worker")
+            try:
+                ready, _, _ = select.select([fd], [], [], min(remaining, 0.5))
+            except (OSError, ValueError) as exc:
+                terminate_process(self.proc)
+                self._fail(f"failed reading {stage} from Handy worker: {exc}")
+            if not ready:
+                if self.proc.poll() is not None:
+                    self._fail(
+                        f"Handy worker exited while waiting for {stage} "
+                        f"(exit {self.proc.returncode})"
+                    )
+                continue
+            try:
+                chunk = os.read(fd, min(65536, size - len(buf)))
+            except OSError as exc:
+                terminate_process(self.proc)
+                self._fail(f"failed reading {stage} from Handy worker: {exc}")
+            if not chunk:
+                terminate_process(self.proc)
+                self._fail(f"Handy worker closed stdout while waiting for {stage}")
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _recv(self, stage: str, timeout: float) -> dict:
+        deadline = time.monotonic() + timeout
+        json_len = struct.unpack("<I", self._read_exact(4, deadline, stage))[0]
+        if json_len == 0 or json_len > MAX_RESPONSE_JSON_BYTES:
+            terminate_process(self.proc)
+            self._fail(f"invalid {stage} response length from Handy worker: {json_len}")
+        payload = self._read_exact(json_len, deadline, stage)
+        try:
+            response = json.loads(payload.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            terminate_process(self.proc)
+            self._fail(f"malformed JSON in {stage} response from Handy worker: {exc}")
+        pcm_len = struct.unpack("<I", self._read_exact(4, deadline, stage))[0]
+        if pcm_len > MAX_RESPONSE_PCM_BYTES:
+            terminate_process(self.proc)
+            self._fail(f"invalid {stage} PCM length from Handy worker: {pcm_len}")
+        if pcm_len:
+            self._read_exact(pcm_len, deadline, stage)
+        if not isinstance(response, dict):
+            terminate_process(self.proc)
+            self._fail(f"unexpected {stage} response from Handy worker")
+        return response
+
+    def _request(
+        self,
+        request: dict,
+        stage: str,
+        expected: str,
+        pcm: bytes | bytearray = b"",
+        send_timeout: float = 60.0,
+        recv_timeout: float = 60.0,
+    ) -> dict:
+        self._send(request, stage, pcm, send_timeout)
+        response = self._recv(stage, recv_timeout)
+        if "Error" in response:
+            self._fail(f"Handy worker error during {stage}: {response['Error']}")
+        if "BackendError" in response:
+            self._fail(
+                f"Handy backend error during {stage}: {response['BackendError']}"
+            )
+        if expected not in response:
+            self._fail(
+                f"unexpected {stage} reply from Handy worker: {str(response)[:300]}"
+            )
+        if not isinstance(response[expected], dict):
+            self._fail(f"invalid {stage} payload from Handy worker")
+        return response
+
+    def transcribe(self, model_path: str, pcm: bytes | bytearray) -> dict:
+        self._request(
+            {"Hello": {"list_devices": False}},
+            "Hello",
+            "Hello",
+            send_timeout=15.0,
+            recv_timeout=HANDY_HELLO_TIMEOUT,
+        )
+        load_started = time.monotonic()
+        load = self._request(
+            {
+                "Load": {
+                    "path": model_path,
+                    "backend": "Auto",
+                    "device": "Auto",
+                }
+            },
+            "Load",
+            "Loaded",
+            send_timeout=15.0,
+            recv_timeout=HANDY_LOAD_TIMEOUT,
+        )
+        load_ms = int((time.monotonic() - load_started) * 1000)
+        loaded = load["Loaded"]
+        for key in ("arch", "variant", "backend", "device"):
+            if not isinstance(loaded.get(key), str):
+                self._fail(f"Handy Loaded reply is missing '{key}'")
+
+        audio_secs = len(pcm) / 4 / SAMPLE_RATE
+        write_timeout = max(60.0, len(pcm) / (16 * 1024 * 1024))
+        run_timeout = max(HANDY_RUN_MIN_TIMEOUT, audio_secs / 20.0)
+        run_started = time.monotonic()
+        response = self._request(
+            {"Run": {"options": {}}},
+            "Run",
+            "Transcript",
+            pcm=pcm,
+            send_timeout=write_timeout,
+            recv_timeout=run_timeout,
+        )
+        transcript = response["Transcript"]
+        text = transcript.get("text")
+        if not isinstance(text, str):
+            self._fail("Handy Transcript reply has no text string")
+        if not text.strip():
+            self._fail("Handy returned an empty transcription (no speech recognized)")
+        language = transcript.get("language")
+        if language is not None and not isinstance(language, str):
+            language = None
+        return {
+            "text": text,
+            "language": language,
+            "model": model_path,
+            "arch": loaded["arch"],
+            "variant": loaded["variant"],
+            "backend": loaded["backend"],
+            "device": loaded["device"],
+            "audio_secs": audio_secs,
+            "load_ms": load_ms,
+            "transcribe_ms": int((time.monotonic() - run_started) * 1000),
+        }
+
+    def close(self) -> None:
+        proc = getattr(self, "proc", None)
+        if proc is None:
+            return
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=HANDY_CLOSE_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            terminate_process(proc)
+        self._stderr_thread.join(timeout=2.0)
+        close_stream(proc.stdout)
+        close_stream(proc.stderr)
+
+
+def main() -> int:
+    cli_started = time.monotonic()
+    parser = argparse.ArgumentParser(
+        description=(
+            "Transcribe a YouTube video or local media file to text "
+            "using Handy's engine without opening the Handy UI."
+        )
+    )
+    parser.add_argument("url", nargs="?", help="YouTube video URL")
+    parser.add_argument(
+        "--file",
+        metavar="PATH",
+        help="local audio/video file instead of a URL (for testing)",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="print JSON with text and metadata instead of plain text",
+    )
+    parser.add_argument(
+        "--model",
+        metavar="PATH_OR_ID",
+        help="GGUF model path or Handy model id (default: Handy's selected model)",
+    )
+    parser.add_argument(
+        "--handy",
+        default=DEFAULT_HANDY,
+        help=f"path to the Handy executable (default: {DEFAULT_HANDY})",
+    )
+    parser.add_argument(
+        "--yt-dlp",
+        metavar="CMD",
+        help="path to yt-dlp (default: from PATH, ~/.local/bin, or uvx)",
+    )
+    parser.add_argument(
+        "--max-seconds",
+        type=float,
+        default=DEFAULT_MAX_SECONDS,
+        help=(
+            "maximum audio duration in seconds "
+            f"(default: {DEFAULT_MAX_SECONDS} = 4h)"
+        ),
+    )
+    args = parser.parse_args()
+
+    if args.file and args.url:
+        parser.error("specify either a URL or --file, not both")
+    if not args.file and not args.url:
+        parser.error("a URL or --file is required")
+    if args.max_seconds <= 0:
+        parser.error("--max-seconds must be positive")
+    max_bytes = int(args.max_seconds * SAMPLE_RATE * 4)
+    if max_bytes > MAX_PROTOCOL_BYTES:
+        parser.error(
+            f"--max-seconds is too large for the Handy protocol "
+            f"(max ~{MAX_PROTOCOL_BYTES / 4 / SAMPLE_RATE:.0f}s)"
+        )
+
+    if args.file:
+        if not os.path.isfile(args.file):
+            die(f"file not found: {args.file}")
+        source = os.path.abspath(args.file)
+        url = None
+    else:
+        url = canonical_youtube_url(args.url)
+        source = url
+
+    ffmpeg = get_ffmpeg()
+    model_path = resolve_model(args.model)
+    if not (os.path.isfile(args.handy) and os.access(args.handy, os.X_OK)):
+        die(f"Handy executable not found: {args.handy}")
+    ytdlp = None if url is None else find_ytdlp(args.yt_dlp)
+
+    decode_started = time.monotonic()
+    if args.file:
+        pcm = decode_file_to_pcm(ffmpeg, source, max_bytes)
+    else:
+        assert ytdlp is not None and url is not None
+        pcm = decode_url_to_pcm(ytdlp, ffmpeg, url, max_bytes)
+    decode_ms = int((time.monotonic() - decode_started) * 1000)
+
+    worker = HandyWorker(args.handy)
+    try:
+        result = worker.transcribe(model_path, pcm)
+    finally:
+        worker.close()
+    result["decode_ms"] = decode_ms
+    result["total_ms"] = int((time.monotonic() - cli_started) * 1000)
+    result["source"] = source
+
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        print(result["text"])
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        raise SystemExit(130)
